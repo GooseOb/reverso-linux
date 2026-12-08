@@ -158,23 +158,18 @@ fn main() {
 
     let cfg = config::load();
     let target_name = target_arg
-        .or(cfg.target_lang.clone())
-        .unwrap_or_else(|| "russian".to_string());
-    let target_name = if lang::is_valid(&target_name) {
-        target_name
-    } else {
-        "russian".to_string()
-    };
+        .as_deref()
+        .or(cfg.target_lang.as_deref())
+        .filter(|target| lang::is_valid(target))
+        .unwrap_or("russian");
     let source_name = cfg
         .last_source_lang
-        .clone()
-        .filter(|source| lang::is_valid(source) && !source.eq_ignore_ascii_case(&target_name))
-        .unwrap_or_else(|| {
-            if target_name.eq_ignore_ascii_case("english") {
-                "russian".to_string()
-            } else {
-                "english".to_string()
-            }
+        .as_deref()
+        .filter(|source| lang::is_valid(source) && !source.eq_ignore_ascii_case(target_name))
+        .unwrap_or(if target_name.eq_ignore_ascii_case("english") {
+            "russian"
+        } else {
+            "english"
         });
 
     if text.is_none() && !bench {

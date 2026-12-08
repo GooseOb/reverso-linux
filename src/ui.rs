@@ -4,6 +4,7 @@ use crate::app::App;
 use crate::lang;
 use crate::translator;
 use cairo::{Context, Format, ImageSurface};
+use std::borrow::Cow;
 use std::f64::consts::PI;
 use std::num::NonZeroU32;
 use std::time::{Duration, Instant};
@@ -374,9 +375,9 @@ fn draw_response(
             Some(0)
         });
         let header = if selected.is_some() {
-            format!("Examples for: {}", opt.translation)
+            Cow::Owned(format!("Examples for: {}", opt.translation))
         } else {
-            "Examples".to_string()
+            Cow::Borrowed("Examples")
         };
         y += draw_text(cr, pctx, &header, x, y, width, 12.0 * scale, true, MUTED) + 5.0 * scale;
 
