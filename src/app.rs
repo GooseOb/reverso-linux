@@ -1,8 +1,10 @@
+use crate::clipboard;
 use crate::config;
 use crate::editor::Editor;
 use crate::lang;
 use crate::translator;
 use crate::ui::Layout;
+use arboard::LinuxClipboardKind;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta};
@@ -59,6 +61,12 @@ pub struct App {
     pub dragging: bool,
     pub pending_cursor: Option<f64>,
     pub pending_anchor: bool,
+    /// Mouse click tracking for double/triple-click selection.
+    pub last_press: Option<(Instant, f64, f64)>,
+    pub click_count: u8,
+    pub pending_word_select: bool,
+    pub pending_select_all: bool,
+    pub pending_paste: Option<String>,
 
     pub preedit: String,
     pub ime_area: Option<(f64, f64, f64)>,
@@ -152,6 +160,11 @@ impl App {
             dragging: false,
             pending_cursor: None,
             pending_anchor: false,
+            last_press: None,
+            click_count: 0,
+            pending_word_select: false,
+            pending_select_all: false,
+            pending_paste: None,
             preedit: String::new(),
             ime_area: None,
             caret_on: true,
@@ -480,30 +493,23 @@ impl App {
         }
     }
 
-    fn clipboard_get(&mut self) -> Option<String> {
-        if self.clipboard.is_none() {
-            self.clipboard = arboard::Clipboard::new().ok();
-        }
-        if let Some(cb) = self.clipboard.as_mut() {
-            if let Ok(text) = cb.get_text() {
-                return Some(text);
-            }
-        }
-        std::process::Command::new("wl-paste")
-            .arg("--no-newline")
-            .output()
-            .ok()
-            .and_then(|o| String::from_utf8(o.stdout).ok())
+    fn clipboard_get_kind(&mut self, kind: LinuxClipboardKind) -> Option<String> {
+        clipboard::get_text(&mut self.clipboard, kind)
     }
 
-    fn clipboard_set(&mut self, text: &str) {
-        if self.clipboard.is_none() {
-            self.clipboard = arboard::Clipboard::new().ok();
-        }
-        if let Some(cb) = self.clipboard.as_mut() {
-            let _ = cb.set_text(text.to_string());
-        } else {
-            let _ = std::process::Command::new("wl-copy").arg(text).spawn();
+    fn clipboard_set_kind(&mut self, text: &str, kind: LinuxClipboardKind) {
+        clipboard::set_text(&mut self.clipboard, text, kind);
+    }
+
+    fn clipboard_get(&mut self) -> Option<String> {
+        self.clipboard_get_kind(LinuxClipboardKind::Clipboard)
+    }
+
+    /// X11's PRIMARY selection follows the current selection, so mouse text
+    /// selections can be pasted with a middle click.
+    pub(crate) fn update_primary(&mut self) {
+        if let Some(text) = self.editor.selected_text() {
+            self.clipboard_set_kind(&text, LinuxClipboardKind::Primary);
         }
     }
 
@@ -544,6 +550,8 @@ impl App {
             return;
         }
 
+        let selection_before = self.editor.selection();
+
         match &event.logical_key {
             Key::Named(NamedKey::Escape) => {
                 event_loop.exit();
@@ -551,6 +559,8 @@ impl App {
             }
             Key::Named(NamedKey::Backspace) => self.editor.backspace(),
             Key::Named(NamedKey::Delete) => self.editor.delete(),
+            Key::Named(NamedKey::ArrowLeft) if ctrl => self.editor.left_word(shift),
+            Key::Named(NamedKey::ArrowRight) if ctrl => self.editor.right_word(shift),
             Key::Named(NamedKey::ArrowLeft) => self.editor.left(shift),
             Key::Named(NamedKey::ArrowRight) => self.editor.right(shift),
             Key::Named(NamedKey::Home) => self.editor.home(shift),
@@ -564,11 +574,13 @@ impl App {
                             "a" => self.editor.select_all(),
                             "c" => {
                                 let text = self.editor.copy();
-                                self.clipboard_set(&text);
+                                self.clipboard_set_kind(&text, LinuxClipboardKind::Clipboard);
+                                self.clipboard_set_kind(&text, LinuxClipboardKind::Primary);
                             }
                             "x" => {
                                 let text = self.editor.cut();
-                                self.clipboard_set(&text);
+                                self.clipboard_set_kind(&text, LinuxClipboardKind::Clipboard);
+                                self.clipboard_set_kind(&text, LinuxClipboardKind::Primary);
                             }
                             "v" => {
                                 if let Some(text) = self.clipboard_get() {
@@ -586,6 +598,9 @@ impl App {
                     }
                 }
             }
+        }
+        if self.editor.selection() != selection_before {
+            self.update_primary();
         }
         self.request_redraw();
     }
@@ -612,6 +627,11 @@ impl App {
     }
 
     pub fn on_press(&mut self, event_loop: &ActiveEventLoop, x: f64, y: f64) {
+        // Any press outside the entry breaks a click sequence.
+        let prev_press = self.last_press.take();
+        self.pending_word_select = false;
+        self.pending_select_all = false;
+
         if self.dropdown.is_some() {
             let hit = self
                 .layout
@@ -671,9 +691,23 @@ impl App {
             return;
         }
         if self.layout.entry.contains(x, y) {
-            self.dragging = true;
+            let now = Instant::now();
+            let repeated = prev_press.is_some_and(|(t, px, py)| {
+                now.duration_since(t) <= Duration::from_millis(500)
+                    && (x - px).abs() <= 6.0
+                    && (y - py).abs() <= 6.0
+            });
+            self.click_count = if repeated {
+                self.click_count.saturating_add(1).min(3)
+            } else {
+                1
+            };
+            self.last_press = Some((now, x, y));
+            self.dragging = self.click_count == 1;
             self.pending_cursor = Some(x);
-            self.pending_anchor = true;
+            self.pending_anchor = self.click_count == 1;
+            self.pending_word_select = self.click_count == 2;
+            self.pending_select_all = self.click_count >= 3;
             self.request_redraw();
             return;
         }
@@ -714,15 +748,32 @@ impl App {
         state: ElementState,
         button: MouseButton,
     ) {
-        if button != MouseButton::Left {
-            return;
-        }
-        match state {
-            ElementState::Pressed => self.on_press(event_loop, self.mouse.0, self.mouse.1),
-            ElementState::Released => {
-                self.dragging = false;
-                self.pending_anchor = false;
+        match button {
+            MouseButton::Left => match state {
+                ElementState::Pressed => self.on_press(event_loop, self.mouse.0, self.mouse.1),
+                ElementState::Released => {
+                    if self.dragging {
+                        self.update_primary();
+                    }
+                    self.dragging = false;
+                    self.pending_anchor = false;
+                }
+            },
+            MouseButton::Middle if state == ElementState::Pressed => {
+                let (x, y) = self.mouse;
+                self.last_press = None;
+                self.click_count = 0;
+                if self.dropdown.is_none() && self.layout.entry.contains(x, y) {
+                    if let Some(text) = self.clipboard_get_kind(LinuxClipboardKind::Primary) {
+                        if !text.is_empty() {
+                            self.pending_paste = Some(text);
+                            self.pending_cursor = Some(x);
+                        }
+                    }
+                    self.request_redraw();
+                }
             }
+            _ => {}
         }
     }
 

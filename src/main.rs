@@ -1,4 +1,5 @@
 mod app;
+mod clipboard;
 mod config;
 mod editor;
 mod lang;
@@ -18,11 +19,15 @@ fn usage(prog: &str) {
         "Usage: {prog} [options] [text...]\n\n\
          Options:\n  \
          -t, --target LANG   Default target language\n  \
+         -s, --selection     Translate the current text selection (PRIMARY)\n  \
          -v, --version       Show version\n  \
          -h, --help          Show this help\n\n\
          Source and target are remembered between sessions.\n\
+         Bind --selection to any shortcut in your compositor to translate\n\
+         text selected in other apps.\n\n\
          Examples:\n  \
          {prog} hello world\n  \
+         {prog} --selection\n  \
          wl-paste -p | {prog}"
     );
 }
@@ -60,6 +65,7 @@ fn main() {
     let mut help = false;
     let mut version = false;
     let mut bench = false;
+    let mut selection = false;
     let mut target_arg: Option<String> = None;
     let mut words: Vec<String> = Vec::new();
     let mut after_dash_dash = false;
@@ -86,6 +92,11 @@ fn main() {
                 }
                 "--bench" => {
                     bench = true;
+                    i += 1;
+                    continue;
+                }
+                "-s" | "--selection" => {
+                    selection = true;
                     i += 1;
                     continue;
                 }
@@ -129,15 +140,21 @@ fn main() {
         config::save_target(target);
     }
 
-    let mut text = if words.is_empty() {
-        if std::io::stdin().is_terminal() {
+    let selected = selection
+        .then(clipboard::read_primary)
+        .flatten()
+        .map(|s| s.trim().chars().take(editor::MAX_TEXT).collect::<String>())
+        .filter(|s| !s.is_empty());
+
+    let mut text = selected.or_else(|| {
+        if !words.is_empty() {
+            Some(words.join(" "))
+        } else if std::io::stdin().is_terminal() {
             None
         } else {
             read_stdin_text()
         }
-    } else {
-        Some(words.join(" "))
-    };
+    });
 
     let cfg = config::load();
     let target_name = target_arg
@@ -161,6 +178,9 @@ fn main() {
         });
 
     if text.is_none() && !bench {
+        if selection {
+            eprintln!("No text in the current selection");
+        }
         // Matches the old CLI: no input means nothing to show.
         return;
     }

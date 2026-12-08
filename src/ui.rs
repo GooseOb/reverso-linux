@@ -6,6 +6,7 @@ use crate::translator;
 use cairo::{Context, Format, ImageSurface};
 use std::f64::consts::PI;
 use std::num::NonZeroU32;
+use std::time::{Duration, Instant};
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 
 type Color = (f64, f64, f64);
@@ -651,20 +652,47 @@ impl App {
         let text_y = entry.y + (entry.h - line_height(&pctx, font)) / 2.0;
         let layout = text_layout(&pctx, &self.editor.text, -1.0, font, false);
 
+        let mut text_changed = false;
         if let Some(mouse_x) = self.pending_cursor.take() {
             let px = ((mouse_x - text_x + self.editor.scroll) * pango::SCALE as f64) as i32;
-            let (_, index, _) = layout.xy_to_index(px, 0);
+            let (_, index, trailing) = layout.xy_to_index(px, 0);
             let mut index = index.max(0) as usize;
+            // `trailing` means the click was in the right half of the cluster,
+            // so place the caret after it (including past the last character).
+            if trailing != 0 && index < self.editor.text.len() {
+                index = self.editor.next(index);
+            }
             index = index.min(self.editor.text.len());
             while index > 0 && !self.editor.text.is_char_boundary(index) {
                 index -= 1;
             }
-            if self.pending_anchor {
+            if let Some(text) = self.pending_paste.take() {
+                // Middle click pastes the PRIMARY selection at the click position.
                 self.editor.anchor = index;
-                self.pending_anchor = false;
+                self.editor.cursor = index;
+                self.editor.insert(&text);
+                self.caret_on = true;
+                self.next_blink = Instant::now() + Duration::from_millis(530);
+                text_changed = true;
+            } else if std::mem::take(&mut self.pending_word_select) {
+                self.editor.select_word(index);
+                self.update_primary();
+            } else if std::mem::take(&mut self.pending_select_all) {
+                self.editor.select_all();
+                self.update_primary();
+            } else {
+                if self.pending_anchor {
+                    self.editor.anchor = index;
+                    self.pending_anchor = false;
+                }
+                self.editor.cursor = index;
             }
-            self.editor.cursor = index;
         }
+        let layout = if text_changed {
+            text_layout(&pctx, &self.editor.text, -1.0, font, false)
+        } else {
+            layout
+        };
 
         let cursor_rect = layout.index_to_pos(self.editor.cursor as i32);
         let mut caret_x =

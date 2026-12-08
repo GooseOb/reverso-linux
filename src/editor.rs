@@ -1,5 +1,11 @@
 pub const MAX_TEXT: usize = 4096;
 
+/// Letters, digits and underscores form a "word" for keyboard and mouse
+/// navigation. Everything else (spaces, punctuation, symbols) is a separator.
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
 #[derive(Default)]
 pub struct Editor {
     pub text: String,
@@ -38,6 +44,89 @@ impl Editor {
             .chars()
             .next()
             .map_or(self.text.len(), |c| i + c.len_utf8())
+    }
+
+    /// Beginning of the word before `i`, skipping over separators first.
+    pub fn prev_word(&self, i: usize) -> usize {
+        let mut i = self.clamp(i);
+        if i > 0 {
+            i = self.prev(i);
+        }
+        while i > 0 {
+            let c = self.text[..i].chars().next_back().unwrap();
+            if is_word_char(c) {
+                break;
+            }
+            i = self.prev(i);
+        }
+        while i > 0 {
+            let c = self.text[..i].chars().next_back().unwrap();
+            if !is_word_char(c) {
+                break;
+            }
+            i = self.prev(i);
+        }
+        i
+    }
+
+    /// Beginning of the word after `i`, skipping the rest of the current word
+    /// and any separators.
+    pub fn next_word(&self, i: usize) -> usize {
+        let mut i = self.clamp(i);
+        while i < self.text.len() {
+            let c = self.text[i..].chars().next().unwrap();
+            if !is_word_char(c) {
+                break;
+            }
+            i = self.next(i);
+        }
+        while i < self.text.len() {
+            let c = self.text[i..].chars().next().unwrap();
+            if is_word_char(c) {
+                break;
+            }
+            i = self.next(i);
+        }
+        i
+    }
+
+    /// Range of the word (or separator run) under `i`, for double-click
+    /// selection.
+    pub fn word_at(&self, i: usize) -> (usize, usize) {
+        let len = self.text.len();
+        if len == 0 {
+            return (0, 0);
+        }
+        let mut i = self.clamp(i);
+        if i == len {
+            i = self.prev(i);
+        } else if i > 0 {
+            let cur = self.text[i..].chars().next().unwrap();
+            let prev = self.text[..i].chars().next_back().unwrap();
+            // A click just after a word selects that word, not the following space.
+            if is_word_char(prev) && !is_word_char(cur) {
+                i = self.prev(i);
+            }
+        }
+        let word = is_word_char(self.text[i..].chars().next().unwrap());
+
+        let mut start = i;
+        while start > 0 {
+            let c = self.text[..start].chars().next_back().unwrap();
+            if is_word_char(c) != word {
+                break;
+            }
+            start = self.prev(start);
+        }
+        let mut end = i;
+        while end < len {
+            let c = self.text[end..].chars().next().unwrap();
+            if is_word_char(c) != word {
+                break;
+            }
+            end = self.next(end);
+        }
+        (start, end)
     }
 
     pub fn selection(&self) -> Option<(usize, usize)> {
@@ -153,6 +242,34 @@ impl Editor {
         }
     }
 
+    pub fn left_word(&mut self, extend: bool) {
+        if !extend {
+            if let Some((a, _)) = self.selection() {
+                self.cursor = a;
+                self.anchor = a;
+                return;
+            }
+        }
+        self.cursor = self.prev_word(self.cursor);
+        if !extend {
+            self.anchor = self.cursor;
+        }
+    }
+
+    pub fn right_word(&mut self, extend: bool) {
+        if !extend {
+            if let Some((_, b)) = self.selection() {
+                self.cursor = b;
+                self.anchor = b;
+                return;
+            }
+        }
+        self.cursor = self.next_word(self.cursor);
+        if !extend {
+            self.anchor = self.cursor;
+        }
+    }
+
     pub fn home(&mut self, extend: bool) {
         self.cursor = 0;
         if !extend {
@@ -170,6 +287,12 @@ impl Editor {
     pub fn select_all(&mut self) {
         self.anchor = 0;
         self.cursor = self.text.len();
+    }
+
+    pub fn select_word(&mut self, i: usize) {
+        let (a, b) = self.word_at(i);
+        self.anchor = a;
+        self.cursor = b;
     }
 
     pub fn selected_text(&self) -> Option<String> {
@@ -190,5 +313,65 @@ impl Editor {
             self.anchor = 0;
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Editor;
+
+    fn editor(text: &str) -> Editor {
+        let mut e = Editor::default();
+        e.set_text(text);
+        e
+    }
+
+    #[test]
+    fn word_movement() {
+        let e = editor("hello, brave world");
+        assert_eq!(e.next_word(0), 7);
+        assert_eq!(e.next_word(3), 7);
+        assert_eq!(e.next_word(7), 13);
+        assert_eq!(e.next_word(e.text.len()), e.text.len());
+        assert_eq!(e.prev_word(e.text.len()), 13);
+        assert_eq!(e.prev_word(15), 13);
+        assert_eq!(e.prev_word(13), 7);
+        assert_eq!(e.prev_word(0), 0);
+    }
+
+    #[test]
+    fn word_selection() {
+        let mut e = editor("hello world");
+        e.select_word(2);
+        assert_eq!(e.selected_text().as_deref(), Some("hello"));
+        e.select_word(8);
+        assert_eq!(e.selected_text().as_deref(), Some("world"));
+        e.select_word(5);
+        assert_eq!(e.selected_text().as_deref(), Some("hello"));
+        e.select_word(e.text.len());
+        assert_eq!(e.selected_text().as_deref(), Some("world"));
+    }
+
+    #[test]
+    fn word_movement_is_utf8_safe() {
+        let mut e = editor("Привет, мир!");
+        assert_eq!(e.next_word(0), 14);
+        assert_eq!(e.prev_word(e.text.len()), 14);
+        e.select_word(1);
+        assert_eq!(e.selected_text().as_deref(), Some("Привет"));
+        e.select_word(16);
+        assert_eq!(e.selected_text().as_deref(), Some("мир"));
+    }
+
+    #[test]
+    fn word_selection_with_shift() {
+        let mut e = editor("one two three");
+        e.left_word(false);
+        assert_eq!(e.cursor, 8);
+        e.left_word(true);
+        assert_eq!(e.cursor, 4);
+        assert_eq!(e.selected_text().as_deref(), Some("two "));
+        e.left_word(true);
+        assert_eq!(e.selected_text().as_deref(), Some("one two "));
     }
 }
