@@ -483,7 +483,7 @@ impl App {
         pixels.resize(stride * ph as usize, 0);
 
         {
-            let image = match unsafe {
+            let Ok(cr) = (unsafe {
                 ImageSurface::create_for_data_unsafe(
                     pixels.as_mut_ptr(),
                     Format::ARgb32,
@@ -491,35 +491,24 @@ impl App {
                     ph,
                     stride as i32,
                 )
-            } {
-                Ok(image) => image,
-                Err(_) => {
-                    self.pixels = pixels;
-                    self.surface = Some(surface);
-                    return;
-                }
-            };
-            let cr = match Context::new(&image) {
-                Ok(cr) => cr,
-                Err(_) => {
-                    self.pixels = pixels;
-                    self.surface = Some(surface);
-                    return;
-                }
+            })
+            .and_then(Context::new) else {
+                self.pixels = pixels;
+                self.surface = Some(surface);
+                return;
             };
             self.render(&cr, pw as f64, ph as f64, scale);
         }
 
-        let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else {
+        if NonZeroU32::new(size.width)
+            .zip(NonZeroU32::new(size.height))
+            .map(|(w, h)| surface.resize(w, h))
+            .is_none_or(|x| x.is_err())
+        {
             self.pixels = pixels;
             self.surface = Some(surface);
             return;
         };
-        if surface.resize(w, h).is_err() {
-            self.pixels = pixels;
-            self.surface = Some(surface);
-            return;
-        }
 
         if self.focused {
             if let Some((x, y, h)) = self.ime_area {
